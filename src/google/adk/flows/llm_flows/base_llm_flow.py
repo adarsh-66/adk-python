@@ -82,6 +82,7 @@ class _LiveOutputTranscriptionBoundary:
   saw_output_transcription: bool = False
   output_transcription_finished: bool = True
   pending_turn_complete: bool = False
+  pending_function_responses: int = 0
 
 
 def _transcription_is_finished(
@@ -96,6 +97,7 @@ def _reset_live_output_transcription_boundary(
   boundary.saw_output_transcription = False
   boundary.output_transcription_finished = True
   boundary.pending_turn_complete = False
+  boundary.pending_function_responses = 0
 
 
 def _live_turn_complete_may_surface(
@@ -105,11 +107,57 @@ def _live_turn_complete_may_surface(
   """Return whether turnComplete may be exposed for this Live model pass."""
   if not llm_response.turn_complete:
     return False
+  if boundary.pending_function_responses > 0:
+    return False
   if llm_response.output_transcription is not None:
     return _transcription_is_finished(llm_response.output_transcription)
   if not boundary.saw_output_transcription:
     return False
   return boundary.output_transcription_finished
+
+
+def _note_live_function_calls(
+    boundary: _LiveOutputTranscriptionBoundary,
+    model_response_event: Event,
+) -> int:
+  """Track in-flight Live tool calls until responses are yielded."""
+  function_calls = model_response_event.get_function_calls()
+  if not function_calls:
+    return 0
+  count = len(function_calls)
+  boundary.pending_function_responses += count
+  return count
+
+
+def _note_live_function_responses_completed(
+    boundary: _LiveOutputTranscriptionBoundary,
+    completed_count: int,
+) -> None:
+  if completed_count <= 0:
+    return
+  boundary.pending_function_responses = max(
+      0, boundary.pending_function_responses - completed_count
+  )
+
+
+def _maybe_build_deferred_turn_complete_event(
+    boundary: _LiveOutputTranscriptionBoundary,
+    model_response_event: Event,
+) -> Optional[Event]:
+  """Build a control event when a deferred turnComplete may now surface."""
+  if not boundary.pending_turn_complete:
+    return None
+  if not _live_turn_complete_may_surface(
+      boundary, LlmResponse(turn_complete=True)
+  ):
+    return None
+  deferred_event = Event(
+      invocation_id=model_response_event.invocation_id,
+      author=model_response_event.author,
+  )
+  deferred_event.turn_complete = True
+  boundary.pending_turn_complete = False
+  return deferred_event
 
 
 def _finalize_model_response_event(
@@ -1114,7 +1162,10 @@ class BaseLlmFlow(ABC):
           llm_response.output_transcription
       )
       if llm_response.turn_complete:
-        if boundary.output_transcription_finished:
+        if (
+            boundary.output_transcription_finished
+            and boundary.pending_function_responses == 0
+        ):
           model_response_event.turn_complete = True
           boundary.pending_turn_complete = False
         else:
@@ -1122,10 +1173,15 @@ class BaseLlmFlow(ABC):
       elif (
           boundary.pending_turn_complete
           and boundary.output_transcription_finished
+          and boundary.pending_function_responses == 0
       ):
         model_response_event.turn_complete = True
         boundary.pending_turn_complete = False
       yield model_response_event
+      if deferred := _maybe_build_deferred_turn_complete_event(
+          boundary, model_response_event
+      ):
+        yield deferred
       return
 
     # Flush audio caches based on control events using configurable settings
@@ -1165,12 +1221,21 @@ class BaseLlmFlow(ABC):
     yield model_response_event
 
     # Handles function calls.
-    if model_response_event.get_function_calls():
+    function_calls = model_response_event.get_function_calls()
+    if function_calls:
+      completed_count = _note_live_function_calls(
+          boundary, model_response_event
+      )
       function_response_event = await functions.handle_function_calls_live(
           invocation_context, model_response_event, llm_request.tools_dict
       )
       # Always yield the function response event first
       yield function_response_event
+      _note_live_function_responses_completed(boundary, completed_count)
+      if deferred := _maybe_build_deferred_turn_complete_event(
+          boundary, model_response_event
+      ):
+        yield deferred
 
       # Check if this is a set_model_response function response
       if json_response := _output_schema_processor.get_structured_model_response(
