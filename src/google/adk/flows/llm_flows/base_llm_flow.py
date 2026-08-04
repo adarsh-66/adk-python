@@ -83,13 +83,21 @@ class _LiveOutputTranscriptionBoundary:
   output_transcription_finished: bool = True
   saw_output_transcription_this_pass: bool = False
   output_transcription_finished_this_pass: bool = True
+  sailor_prose_finished: bool = False
   pending_turn_complete: bool = False
+  pending_function_responses: int = 0
 
 
 def _transcription_is_finished(
     transcription: Optional[types.Transcription],
 ) -> bool:
   return bool(transcription and transcription.finished is True)
+
+
+def _transcription_has_text(
+    transcription: Optional[types.Transcription],
+) -> bool:
+  return bool(transcription and transcription.text and transcription.text.strip())
 
 
 def _reset_live_output_transcription_pass(
@@ -105,7 +113,9 @@ def _reset_live_output_transcription_boundary(
 ) -> None:
   boundary.saw_output_transcription = False
   boundary.output_transcription_finished = True
+  boundary.sailor_prose_finished = False
   boundary.pending_turn_complete = False
+  boundary.pending_function_responses = 0
   _reset_live_output_transcription_pass(boundary)
 
 
@@ -116,11 +126,66 @@ def _live_turn_complete_may_surface(
   """Return whether turnComplete may be exposed for this Live model pass."""
   if not llm_response.turn_complete:
     return False
+  if boundary.pending_function_responses > 0:
+    return False
   if llm_response.output_transcription is not None:
     return _transcription_is_finished(llm_response.output_transcription)
-  if not boundary.saw_output_transcription_this_pass:
+  if boundary.saw_output_transcription_this_pass:
+    return boundary.output_transcription_finished_this_pass
+  return False
+
+
+def _deferred_turn_complete_may_surface(
+    boundary: _LiveOutputTranscriptionBoundary,
+) -> bool:
+  """Return whether a pending turnComplete may surface after tools complete."""
+  if boundary.pending_function_responses > 0:
     return False
-  return boundary.output_transcription_finished_this_pass
+  if boundary.saw_output_transcription_this_pass:
+    return boundary.output_transcription_finished_this_pass
+  return boundary.sailor_prose_finished
+
+
+def _note_live_function_calls(
+    boundary: _LiveOutputTranscriptionBoundary,
+    model_response_event: Event,
+) -> int:
+  """Track in-flight Live tool calls until responses are yielded."""
+  function_calls = model_response_event.get_function_calls()
+  if not function_calls:
+    return 0
+  count = len(function_calls)
+  boundary.pending_function_responses += count
+  return count
+
+
+def _note_live_function_responses_completed(
+    boundary: _LiveOutputTranscriptionBoundary,
+    completed_count: int,
+) -> None:
+  if completed_count <= 0:
+    return
+  boundary.pending_function_responses = max(
+      0, boundary.pending_function_responses - completed_count
+  )
+
+
+def _maybe_build_deferred_turn_complete_event(
+    boundary: _LiveOutputTranscriptionBoundary,
+    model_response_event: Event,
+) -> Optional[Event]:
+  """Build a control event when a deferred turnComplete may now surface."""
+  if not boundary.pending_turn_complete:
+    return None
+  if not _deferred_turn_complete_may_surface(boundary):
+    return None
+  deferred_event = Event(
+      invocation_id=model_response_event.invocation_id,
+      author=model_response_event.author,
+  )
+  deferred_event.turn_complete = True
+  boundary.pending_turn_complete = False
+  return deferred_event
 
 
 def _finalize_model_response_event(
@@ -1071,10 +1136,6 @@ class BaseLlmFlow(ABC):
     """
 
     boundary = self._live_output_transcription_boundary(invocation_context)
-    if llm_response.input_transcription and _transcription_is_finished(
-        llm_response.input_transcription
-    ):
-      _reset_live_output_transcription_boundary(boundary)
 
     # Runs processors.
     async with Aclosing(
@@ -1108,6 +1169,7 @@ class BaseLlmFlow(ABC):
 
     # Handle transcription events ONCE per llm_response, outside the event loop
     if llm_response.input_transcription:
+      _reset_live_output_transcription_boundary(boundary)
       model_response_event.input_transcription = (
           llm_response.input_transcription
       )
@@ -1128,16 +1190,17 @@ class BaseLlmFlow(ABC):
       boundary.output_transcription_finished_this_pass = (
           boundary.output_transcription_finished
       )
+      if (
+          boundary.output_transcription_finished_this_pass
+          and _transcription_has_text(llm_response.output_transcription)
+      ):
+        boundary.sailor_prose_finished = True
       if llm_response.turn_complete:
-        if boundary.output_transcription_finished_this_pass:
-          model_response_event.turn_complete = True
-          boundary.pending_turn_complete = False
-          _reset_live_output_transcription_pass(boundary)
-        else:
-          boundary.pending_turn_complete = True
+        boundary.pending_turn_complete = True
       elif (
           boundary.pending_turn_complete
           and boundary.output_transcription_finished_this_pass
+          and boundary.pending_function_responses == 0
       ):
         model_response_event.turn_complete = True
         boundary.pending_turn_complete = False
@@ -1188,13 +1251,22 @@ class BaseLlmFlow(ABC):
     yield model_response_event
 
     # Handles function calls.
-    if model_response_event.get_function_calls():
+    function_calls = model_response_event.get_function_calls()
+    if function_calls:
+      completed_count = _note_live_function_calls(
+          boundary, model_response_event
+      )
       function_response_event = await functions.handle_function_calls_live(
           invocation_context, model_response_event, llm_request.tools_dict
       )
       # Always yield the function response event first
       yield function_response_event
+      _note_live_function_responses_completed(boundary, completed_count)
       _reset_live_output_transcription_pass(boundary)
+      if deferred := _maybe_build_deferred_turn_complete_event(
+          boundary, model_response_event
+      ):
+        yield deferred
 
       # Check if this is a set_model_response function response
       if json_response := _output_schema_processor.get_structured_model_response(
