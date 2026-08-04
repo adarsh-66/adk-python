@@ -92,22 +92,6 @@ def _transcription_is_finished(
   return bool(transcription and transcription.finished is True)
 
 
-def _transcription_has_text(
-    transcription: Optional[types.Transcription],
-) -> bool:
-  return bool(transcription and transcription.text and transcription.text.strip())
-
-
-def _transcription_is_consumer_finished(
-    transcription: Optional[types.Transcription],
-) -> bool:
-  """Finished OT with prose bytes — empty finished OT must not authorize TC."""
-  return (
-      _transcription_is_finished(transcription)
-      and _transcription_has_text(transcription)
-  )
-
-
 def _reset_live_output_transcription_pass(
     boundary: _LiveOutputTranscriptionBoundary,
 ) -> None:
@@ -133,9 +117,7 @@ def _live_turn_complete_may_surface(
   if not llm_response.turn_complete:
     return False
   if llm_response.output_transcription is not None:
-    return _transcription_is_consumer_finished(
-        llm_response.output_transcription
-    )
+    return _transcription_is_finished(llm_response.output_transcription)
   if not boundary.saw_output_transcription_this_pass:
     return False
   return boundary.output_transcription_finished_this_pass
@@ -1139,13 +1121,12 @@ class BaseLlmFlow(ABC):
       )
       model_response_event.partial = llm_response.partial
       boundary.saw_output_transcription = True
-      if _transcription_has_text(llm_response.output_transcription):
-        boundary.saw_output_transcription_this_pass = True
+      boundary.saw_output_transcription_this_pass = True
       boundary.output_transcription_finished = _transcription_is_finished(
           llm_response.output_transcription
       )
       boundary.output_transcription_finished_this_pass = (
-          _transcription_is_consumer_finished(llm_response.output_transcription)
+          boundary.output_transcription_finished
       )
       if llm_response.turn_complete:
         if boundary.output_transcription_finished_this_pass:
