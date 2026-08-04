@@ -61,6 +61,20 @@ def test_live_turn_complete_may_surface_rejects_bare_tc_with_stale_prior_pass():
   assert not base_llm_flow._live_turn_complete_may_surface(boundary, response)
 
 
+def test_live_turn_complete_may_surface_rejects_empty_finished_ot():
+  boundary = base_llm_flow._LiveOutputTranscriptionBoundary(
+      saw_output_transcription=True,
+      output_transcription_finished=True,
+      saw_output_transcription_this_pass=True,
+      output_transcription_finished_this_pass=False,
+  )
+  response = LlmResponse(
+      turn_complete=True,
+      output_transcription=types.Transcription(text='', finished=True),
+  )
+  assert not base_llm_flow._live_turn_complete_may_surface(boundary, response)
+
+
 def test_live_turn_complete_may_surface_allows_finished_ot():
   boundary = base_llm_flow._LiveOutputTranscriptionBoundary(
       saw_output_transcription=True,
