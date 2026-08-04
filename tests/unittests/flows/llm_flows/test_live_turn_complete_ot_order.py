@@ -176,3 +176,54 @@ async def test_postprocess_live_holds_bare_tc_after_prior_pass_finished_ot():
     pass_two_ot.append(event)
 
   assert pass_two_ot[0].turn_complete is True
+
+
+@pytest.mark.asyncio
+async def test_postprocess_live_resets_boundary_on_user_input_start():
+  flow = BaseLlmFlowForTesting()
+  agent = Agent(name='root_agent', model='gemini-2.5-flash')
+  ctx = await testing_utils.create_invocation_context(agent=agent)
+  llm_request = LlmRequest()
+  base_event = Event(
+      invocation_id=ctx.invocation_id,
+      author=agent.name,
+  )
+
+  async for _ in flow._postprocess_live(
+      ctx,
+      llm_request,
+      LlmResponse(
+          output_transcription=types.Transcription(
+              text='Prior answer', finished=False
+          ),
+      ),
+      Event.model_validate(base_event.model_dump()),
+  ):
+    pass
+
+  async for _ in flow._postprocess_live(
+      ctx,
+      llm_request,
+      LlmResponse(turn_complete=True),
+      Event.model_validate(base_event.model_dump()),
+  ):
+    pass
+
+  boundary = flow._live_output_transcription_boundary(ctx)
+  assert boundary.pending_turn_complete
+
+  async for _ in flow._postprocess_live(
+      ctx,
+      llm_request,
+      LlmResponse(
+          input_transcription=types.Transcription(
+              text='Next user turn', finished=False
+          ),
+      ),
+      Event.model_validate(base_event.model_dump()),
+  ):
+    pass
+
+  boundary = flow._live_output_transcription_boundary(ctx)
+  assert not boundary.pending_turn_complete
+  assert not boundary.saw_output_transcription_this_pass

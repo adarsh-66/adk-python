@@ -1071,10 +1071,6 @@ class BaseLlmFlow(ABC):
     """
 
     boundary = self._live_output_transcription_boundary(invocation_context)
-    if llm_response.input_transcription and _transcription_is_finished(
-        llm_response.input_transcription
-    ):
-      _reset_live_output_transcription_boundary(boundary)
 
     # Runs processors.
     async with Aclosing(
@@ -1108,6 +1104,7 @@ class BaseLlmFlow(ABC):
 
     # Handle transcription events ONCE per llm_response, outside the event loop
     if llm_response.input_transcription:
+      _reset_live_output_transcription_boundary(boundary)
       model_response_event.input_transcription = (
           llm_response.input_transcription
       )
