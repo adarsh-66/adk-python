@@ -18,6 +18,7 @@ from abc import ABC
 import asyncio
 import inspect
 import logging
+from dataclasses import dataclass
 from typing import AsyncGenerator
 from typing import Optional
 from typing import TYPE_CHECKING
@@ -72,6 +73,43 @@ DEFAULT_MAX_RECONNECT_ATTEMPTS = 5
 
 # Statistics configuration
 DEFAULT_ENABLE_CACHE_STATISTICS = False
+
+
+@dataclass
+class _LiveOutputTranscriptionBoundary:
+  """Tracks whether a Live model pass may surface turnComplete to consumers."""
+
+  saw_output_transcription: bool = False
+  output_transcription_finished: bool = True
+  pending_turn_complete: bool = False
+
+
+def _transcription_is_finished(
+    transcription: Optional[types.Transcription],
+) -> bool:
+  return bool(transcription and transcription.finished is True)
+
+
+def _reset_live_output_transcription_boundary(
+    boundary: _LiveOutputTranscriptionBoundary,
+) -> None:
+  boundary.saw_output_transcription = False
+  boundary.output_transcription_finished = True
+  boundary.pending_turn_complete = False
+
+
+def _live_turn_complete_may_surface(
+    boundary: _LiveOutputTranscriptionBoundary,
+    llm_response: LlmResponse,
+) -> bool:
+  """Return whether turnComplete may be exposed for this Live model pass."""
+  if not llm_response.turn_complete:
+    return False
+  if llm_response.output_transcription is not None:
+    return _transcription_is_finished(llm_response.output_transcription)
+  if not boundary.saw_output_transcription:
+    return False
+  return boundary.output_transcription_finished
 
 
 def _finalize_model_response_event(
@@ -471,6 +509,9 @@ class BaseLlmFlow(ABC):
 
     # Initialize configuration and managers
     self.audio_cache_manager = AudioCacheManager()
+    self._live_ot_boundary_states: dict[
+        str, _LiveOutputTranscriptionBoundary
+    ] = {}
 
   async def run_live(
       self,
@@ -1018,6 +1059,12 @@ class BaseLlmFlow(ABC):
       A generator of events.
     """
 
+    boundary = self._live_output_transcription_boundary(invocation_context)
+    if llm_response.input_transcription and _transcription_is_finished(
+        llm_response.input_transcription
+    ):
+      _reset_live_output_transcription_boundary(boundary)
+
     # Runs processors.
     async with Aclosing(
         self._postprocess_run_processors_async(invocation_context, llm_response)
@@ -1062,29 +1109,59 @@ class BaseLlmFlow(ABC):
           llm_response.output_transcription
       )
       model_response_event.partial = llm_response.partial
+      boundary.saw_output_transcription = True
+      boundary.output_transcription_finished = _transcription_is_finished(
+          llm_response.output_transcription
+      )
+      if llm_response.turn_complete:
+        if boundary.output_transcription_finished:
+          model_response_event.turn_complete = True
+          boundary.pending_turn_complete = False
+        else:
+          boundary.pending_turn_complete = True
+      elif (
+          boundary.pending_turn_complete
+          and boundary.output_transcription_finished
+      ):
+        model_response_event.turn_complete = True
+        boundary.pending_turn_complete = False
       yield model_response_event
       return
 
     # Flush audio caches based on control events using configurable settings
     if invocation_context.run_config.save_live_blob:
-      flushed_events = await self._handle_control_event_flush(
-          invocation_context, llm_response
-      )
-      for event in flushed_events:
-        yield event
-      if flushed_events:
-        # NOTE below return is O.K. for now, because currently we only flush
-        # events on interrupted or turn_complete. turn_complete is a pure
-        # control event and interrupted is not with content but those content
-        # is ignorable because model is already interrupted. If we have other
-        # case to flush events in the future that are not pure control events,
-        # we should not return here.
-        return
+      if not (
+          llm_response.turn_complete
+          and not _live_turn_complete_may_surface(boundary, llm_response)
+      ):
+        flushed_events = await self._handle_control_event_flush(
+            invocation_context, llm_response
+        )
+        for event in flushed_events:
+          yield event
+        if flushed_events:
+          # NOTE below return is O.K. for now, because currently we only flush
+          # events on interrupted or turn_complete. turn_complete is a pure
+          # control event and interrupted is not with content but those content
+          # is ignorable because model is already interrupted. If we have other
+          # case to flush events in the future that are not pure control events,
+          # we should not return here.
+          return
 
     # Builds the event.
     model_response_event = self._finalize_model_response_event(
         llm_request, llm_response, model_response_event
     )
+    if llm_response.turn_complete and not _live_turn_complete_may_surface(
+        boundary, llm_response
+    ):
+      model_response_event.turn_complete = None
+      boundary.pending_turn_complete = True
+    elif boundary.pending_turn_complete and _live_turn_complete_may_surface(
+        boundary, llm_response
+    ):
+      model_response_event.turn_complete = True
+      boundary.pending_turn_complete = False
     yield model_response_event
 
     # Handles function calls.
@@ -1275,6 +1352,17 @@ class BaseLlmFlow(ABC):
     async with Aclosing(_call_llm_with_tracing()) as agen:
       async for event in agen:
         yield event
+
+  def _live_output_transcription_boundary(
+      self, invocation_context: InvocationContext
+  ) -> _LiveOutputTranscriptionBoundary:
+    boundary = self._live_ot_boundary_states.get(
+        invocation_context.invocation_id
+    )
+    if boundary is None:
+      boundary = _LiveOutputTranscriptionBoundary()
+      self._live_ot_boundary_states[invocation_context.invocation_id] = boundary
+    return boundary
 
   def _finalize_model_response_event(
       self,
