@@ -32,6 +32,8 @@ def test_live_turn_complete_may_surface_requires_finished_ot():
   boundary = base_llm_flow._LiveOutputTranscriptionBoundary(
       saw_output_transcription=True,
       output_transcription_finished=False,
+      saw_output_transcription_this_pass=True,
+      output_transcription_finished_this_pass=False,
   )
   response = LlmResponse(
       turn_complete=True,
@@ -48,10 +50,23 @@ def test_live_turn_complete_may_surface_rejects_tc_before_any_ot():
   assert not base_llm_flow._live_turn_complete_may_surface(boundary, response)
 
 
+def test_live_turn_complete_may_surface_rejects_bare_tc_with_stale_prior_pass():
+  boundary = base_llm_flow._LiveOutputTranscriptionBoundary(
+      saw_output_transcription=True,
+      output_transcription_finished=True,
+      saw_output_transcription_this_pass=False,
+      output_transcription_finished_this_pass=True,
+  )
+  response = LlmResponse(turn_complete=True)
+  assert not base_llm_flow._live_turn_complete_may_surface(boundary, response)
+
+
 def test_live_turn_complete_may_surface_allows_finished_ot():
   boundary = base_llm_flow._LiveOutputTranscriptionBoundary(
       saw_output_transcription=True,
       output_transcription_finished=True,
+      saw_output_transcription_this_pass=True,
+      output_transcription_finished_this_pass=True,
   )
   response = LlmResponse(turn_complete=True)
   assert base_llm_flow._live_turn_complete_may_surface(boundary, response)
@@ -107,3 +122,57 @@ async def test_postprocess_live_defers_turn_complete_until_ot_finishes():
     finished.append(event)
 
   assert finished[0].turn_complete is True
+
+
+@pytest.mark.asyncio
+async def test_postprocess_live_holds_bare_tc_after_prior_pass_finished_ot():
+  flow = BaseLlmFlowForTesting()
+  agent = Agent(name='root_agent', model='gemini-2.5-flash')
+  ctx = await testing_utils.create_invocation_context(agent=agent)
+  llm_request = LlmRequest()
+  base_event = Event(
+      invocation_id=ctx.invocation_id,
+      author=agent.name,
+  )
+
+  pass_one = []
+  async for event in flow._postprocess_live(
+      ctx,
+      llm_request,
+      LlmResponse(
+          output_transcription=types.Transcription(
+              text='Pass one prose', finished=True
+          ),
+          turn_complete=True,
+      ),
+      Event.model_validate(base_event.model_dump()),
+  ):
+    pass_one.append(event)
+
+  assert pass_one[0].turn_complete is True
+
+  pass_two = []
+  async for event in flow._postprocess_live(
+      ctx,
+      llm_request,
+      LlmResponse(turn_complete=True),
+      Event.model_validate(base_event.model_dump()),
+  ):
+    pass_two.append(event)
+
+  assert pass_two[0].turn_complete is None
+
+  pass_two_ot = []
+  async for event in flow._postprocess_live(
+      ctx,
+      llm_request,
+      LlmResponse(
+          output_transcription=types.Transcription(
+              text='Pass two prose', finished=True
+          ),
+      ),
+      Event.model_validate(base_event.model_dump()),
+  ):
+    pass_two_ot.append(event)
+
+  assert pass_two_ot[0].turn_complete is True

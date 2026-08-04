@@ -81,6 +81,8 @@ class _LiveOutputTranscriptionBoundary:
 
   saw_output_transcription: bool = False
   output_transcription_finished: bool = True
+  saw_output_transcription_this_pass: bool = False
+  output_transcription_finished_this_pass: bool = True
   pending_turn_complete: bool = False
 
 
@@ -90,12 +92,21 @@ def _transcription_is_finished(
   return bool(transcription and transcription.finished is True)
 
 
+def _reset_live_output_transcription_pass(
+    boundary: _LiveOutputTranscriptionBoundary,
+) -> None:
+  """Reset pass-scoped OT state at model-pass boundaries."""
+  boundary.saw_output_transcription_this_pass = False
+  boundary.output_transcription_finished_this_pass = True
+
+
 def _reset_live_output_transcription_boundary(
     boundary: _LiveOutputTranscriptionBoundary,
 ) -> None:
   boundary.saw_output_transcription = False
   boundary.output_transcription_finished = True
   boundary.pending_turn_complete = False
+  _reset_live_output_transcription_pass(boundary)
 
 
 def _live_turn_complete_may_surface(
@@ -107,9 +118,9 @@ def _live_turn_complete_may_surface(
     return False
   if llm_response.output_transcription is not None:
     return _transcription_is_finished(llm_response.output_transcription)
-  if not boundary.saw_output_transcription:
+  if not boundary.saw_output_transcription_this_pass:
     return False
-  return boundary.output_transcription_finished
+  return boundary.output_transcription_finished_this_pass
 
 
 def _finalize_model_response_event(
@@ -1110,21 +1121,27 @@ class BaseLlmFlow(ABC):
       )
       model_response_event.partial = llm_response.partial
       boundary.saw_output_transcription = True
+      boundary.saw_output_transcription_this_pass = True
       boundary.output_transcription_finished = _transcription_is_finished(
           llm_response.output_transcription
       )
+      boundary.output_transcription_finished_this_pass = (
+          boundary.output_transcription_finished
+      )
       if llm_response.turn_complete:
-        if boundary.output_transcription_finished:
+        if boundary.output_transcription_finished_this_pass:
           model_response_event.turn_complete = True
           boundary.pending_turn_complete = False
+          _reset_live_output_transcription_pass(boundary)
         else:
           boundary.pending_turn_complete = True
       elif (
           boundary.pending_turn_complete
-          and boundary.output_transcription_finished
+          and boundary.output_transcription_finished_this_pass
       ):
         model_response_event.turn_complete = True
         boundary.pending_turn_complete = False
+        _reset_live_output_transcription_pass(boundary)
       yield model_response_event
       return
 
@@ -1162,6 +1179,12 @@ class BaseLlmFlow(ABC):
     ):
       model_response_event.turn_complete = True
       boundary.pending_turn_complete = False
+      _reset_live_output_transcription_pass(boundary)
+    elif (
+        llm_response.turn_complete
+        and model_response_event.turn_complete
+    ):
+      _reset_live_output_transcription_pass(boundary)
     yield model_response_event
 
     # Handles function calls.
@@ -1171,6 +1194,7 @@ class BaseLlmFlow(ABC):
       )
       # Always yield the function response event first
       yield function_response_event
+      _reset_live_output_transcription_pass(boundary)
 
       # Check if this is a set_model_response function response
       if json_response := _output_schema_processor.get_structured_model_response(
